@@ -316,8 +316,61 @@ login form:
 ddev drush uli --uri=https://<project>.ddev.site --no-browser
 ```
 
-Example script (`shot.js`) that screenshots the home page, logs in, and
-screenshots the admin content listing:
+### The `ddev shots` command
+
+The easiest way is the `ddev shots` host command in
+[`scripts/ddev-commands/host/shots`](../scripts/ddev-commands/host/shots),
+which wraps all of the above (proxy bypass, certificate, one-time login
+link). Copy it into the project once DDEV is configured:
+
+```bash
+mkdir -p .ddev/commands/host
+cp <this-repo>/scripts/ddev-commands/host/shots .ddev/commands/host/
+```
+
+```text
+ddev shots [--login[=name]] [--mobile] [--no-full] [--out=dir] [path|url ...]
+```
+
+```bash
+ddev shots                                        # the home page
+ddev shots --login --mobile / /admin/content      # logged in as user 1, plus a phone-sized capture
+```
+
+- With no path it screenshots `/`. Paths are relative to the project's
+  primary URL; full URLs work too.
+- Captures are full-page at 1280x800; `--no-full` limits them to the
+  viewport, and `--mobile` adds a 390x844 capture of every page.
+- `--login` logs in through `drush uli` as user 1, `--login=name` as that
+  user.
+- PNGs go to `shots/` in the project (`--out=dir` changes that), named
+  `<slug>-desktop.png` and `<slug>-mobile.png`. **Add `/shots/` to the
+  project's `.gitignore`** if you adopt the command in your own repository.
+  Under the `ddev` wrapper the command runs as `ubuntu`, so an `--out`
+  directory must be writable by that user (root's `/tmp` directories often
+  aren't: `EACCES: permission denied, mkdir`).
+- It prints `status  file  "title"` for every page and exits non-zero if any
+  page returned a status of 400 or more, or failed to load.
+
+Output of the second example on the Umami demo site:
+
+```text
+200  /home/user/d11demo/shots/home-desktop.png  "Home | Drush Site-Install"
+200  /home/user/d11demo/shots/admin-content-desktop.png  "Content | Drush Site-Install"
+200  /home/user/d11demo/shots/home-mobile.png  "Home | Drush Site-Install"
+200  /home/user/d11demo/shots/admin-content-mobile.png  "Content | Drush Site-Install"
+```
+
+Playwright runs on the host, not in the web container. The command finds the
+preinstalled copy itself: it sets `NODE_PATH` to the global npm root and,
+when unset, `PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers`, because the `ddev`
+wrapper re-runs DDEV as `ubuntu` with only `PATH` preserved.
+
+### Writing your own script
+
+For anything `ddev shots` doesn't cover (clicking through a form, waiting for
+an element), write a Playwright script. This example (`shot.js`) screenshots
+the home page, logs in, and screenshots the admin content listing:
 
 ```js
 const { chromium } = require('playwright');
