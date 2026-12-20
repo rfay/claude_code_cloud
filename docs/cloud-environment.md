@@ -171,9 +171,9 @@ ddev_global_config() {
 }
 
 install_ngrok() {
-  # ngrok for `ddev share` (cloudflared can't work here). NGROK_AUTHTOKEN is
-  # set in the environment settings; store it in ubuntu's ngrok config because
-  # the ddev wrapper passes only PATH through to ubuntu.
+  # ngrok for `ddev share` (cloudflared can't work here). The setup script
+  # has been observed to run without the environment's variables, so the
+  # NGROK_AUTHTOKEN branch below normally doesn't fire; see "What doesn't work".
   local tgz=/tmp/ngrok.tgz
   curl -fsSL https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz -o "$tgz" &&
   tar -xzf "$tgz" -C /usr/local/bin &&
@@ -366,11 +366,25 @@ them to you.
 - **`ddev share` with cloudflared.** It gets a `*.trycloudflare.com` URL, but
   the tunnel needs Cloudflare's edge on port 7844, which is blocked
   (`dial tcp ...:7844: i/o timeout`); the URL answers 530.
-- **`ddev share` with ngrok** (tested with 3.39.11). Going straight through the
-  egress gateway, ngrok first rejects the re-signed certificate
-  (`x509: certificate signed by unknown authority`). With `connect_cas: host`
-  under `agent:` in `~/.config/ngrok/ngrok.yml`, TLS verifies, but the gateway
-  then closes the tunnel (`failed to send authentication request: session
+- **`ddev share` with ngrok.** Observed with ngrok 3.39.16 and DDEV v1.25.6
+  (2026-12-20):
+  - Under the `ddev` wrapper, ngrok runs as `ubuntu` with only `PATH`
+    preserved, so without `HTTPS_PROXY`. It then fails with
+    `x509: certificate signed by unknown authority`.
+  - With `HTTPS_PROXY` passed through
+    (`sudo -n -u ubuntu -H env HTTPS_PROXY="$HTTPS_PROXY" /usr/bin/ddev share ...`)
+    the certificate error is gone and ngrok authenticates a real token, but
+    the ngrok server then closes the session with `ERR_NGROK_9009`: "Running
+    the agent with an http/s proxy is a Pay-as-you-go feature". So on a free
+    ngrok plan `ddev share` cannot work here. Whether a paid plan carries
+    traffic is untested.
+  - The setup script's `install_ngrok` step cannot store `NGROK_AUTHTOKEN`:
+    the setup script runs without the environment's variables (the variable
+    was present in the session, but `ubuntu`'s `ngrok.yml` was absent).
+
+  Earlier, with 3.39.11 going straight through the egress gateway, setting
+  `connect_cas: host` under `agent:` in `~/.config/ngrok/ngrok.yml` made TLS
+  verify, but the gateway then closed the tunnel (`failed to send authentication request: session
   closed`). The sandbox's own notes (`/root/.ccr/README.md`) list ngrok as an
   unsupported client.
 - **Anything on ports other than 80/443**: SSH git remotes (port 22), 8080,
