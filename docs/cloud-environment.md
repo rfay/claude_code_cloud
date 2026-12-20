@@ -49,7 +49,9 @@ is created, before Claude starts.
   installs a `/usr/local/bin/ddev` wrapper that re-runs any `ddev` command as
   `ubuntu` in the current directory. Claude (and you) just type `ddev ...`.
 - Docker isn't running by default. The script starts `dockerd` and waits for
-  it to answer.
+  it to answer. That covers a fresh container only; see
+  [section 3](#3-sessionstart-hook-restart-docker-after-a-resume) for resumed
+  sessions.
 - All outbound HTTPS from the containers passes through the sandbox's
   **TLS-inspecting egress gateway**, which re-signs certificates with its own
   CA. Without that CA, every download inside the DDEV containers fails with
@@ -236,9 +238,33 @@ Notes on the script:
   below), so it's optional and harmless.
 - If your repository already carries a DDEV project (`.ddev/config.yaml`
   committed), `download_images` pre-pulls its images; otherwise it's a no-op
-  until you run `ddev config` in step 3.
+  until you run `ddev config` in step 4.
 
-## 3. First run in a session
+## 3. SessionStart hook: restart Docker after a resume
+
+The setup script runs only when the container is created. When a session is
+resumed later, `dockerd` may no longer be running, and every `ddev` command
+fails with `Cannot connect to the Docker daemon at unix:///var/run/docker.sock`.
+
+A [SessionStart hook](https://code.claude.com/docs/en/hooks) fixes that, because
+hooks are read from the repository and run when a session starts or resumes.
+This repo carries one:
+
+- [`.claude/hooks/session-start.sh`](../.claude/hooks/session-start.sh) starts
+  `dockerd` if it is installed but not answering, and waits up to 60 seconds.
+  It does nothing outside cloud sessions (`CLAUDE_CODE_REMOTE` is not `true`)
+  or when Docker is already up, so it costs nothing on a normal start.
+- [`.claude/settings.json`](../.claude/settings.json) registers it.
+
+If you attach the environment to your own repository, copy both files into it
+(merge the `hooks` block into an existing `.claude/settings.json`) and commit
+them. A session uses the hook from the branch it checked out, so it takes
+effect everywhere once it is on the default branch.
+
+The hook starts Docker only. The project's containers are stopped after a
+resume, so run `ddev start` again; the database volume is kept.
+
+## 4. First run in a session
 
 If your repository doesn't already carry a DDEV project, build DDEV's
 Drupal 11 quickstart in the checkout:
@@ -267,7 +293,7 @@ The login above is `admin` / `admin`. The `demo_umami` profile gives the
 example a populated front page and demo content. The weak password is fine
 here because nobody outside the container can reach the site.
 
-## 4. Using curl
+## 5. Using curl
 
 The session's tools send traffic through an agent proxy (`$HTTPS_PROXY`,
 `http://127.0.0.1:<port>`; the port varies by session), which can't reach
@@ -298,7 +324,7 @@ Other ways in, without the router or TLS:
   `web:80 -> 127.0.0.1:32773`): `curl --noproxy '*' http://127.0.0.1:32773/`.
   The port changes on every restart.
 
-## 5. Using Playwright
+## 6. Using Playwright
 
 Playwright (Node, installed globally) and Chromium (`/opt/pw-browsers`) are
 preinstalled. **Don't run `playwright install`.** Two settings are needed:
@@ -388,6 +414,7 @@ blocked this way.
 | `DDEV is not designed to be run with root privileges` | The wrapper is missing (`which ddev` shows `/usr/bin/ddev`). Run `sudo -u ubuntu -H bash -c 'cd /workspace/<repo> && /usr/bin/ddev <command>'`. |
 | `permission denied ... /var/run/docker.sock` | `ubuntu` isn't in the `docker` group; `id ubuntu` should list it. |
 | Docker not responding | See `/tmp/dockerd.log`. |
+| `Cannot connect to the Docker daemon` after resuming a session | `dockerd` isn't running. Add the [SessionStart hook](#3-sessionstart-hook-restart-docker-after-a-resume), or start it by hand: `rm -f /var/run/docker.pid; nohup dockerd >/tmp/dockerd.log 2>&1 &`, then `ddev start`. |
 | Files in the repo owned by root | The checkout didn't exist when the script ran: `chown -R ubuntu:ubuntu /workspace/<repo>`. |
 | `self-signed certificate in certificate chain` in a container; image build stuck in `composer self-update` | Egress CA not installed. Check `~/.ddev/web-build/pre.Dockerfile.ccr-ca`, then `ddev utility rebuild`. |
 | `curl error 77 ... error setting certificate file` in a container; `composer install` exits 100 on start | Two certs on one line in `ccr-ca.crt`. Rebuild it with `awk 1` (as in the script), then `ddev restart`. |
