@@ -76,8 +76,16 @@ startup reports the real problem. Optional steps only print a warning.
 exec > >(tee -a /tmp/setup-script.log) 2>&1
 set -uo pipefail
 
-# The checkout is the only directory under /workspace.
-PROJECT=$(find /workspace -mindepth 1 -maxdepth 1 -type d | head -n1)
+# The script starts in the directory that holds the checkout (/workspace or
+# /home/user, depending on the image). Prefer a checkout that already has a
+# DDEV project; otherwise take the first directory there.
+PROJECT=
+for d in "$PWD"/*/; do
+  [ -d "$d" ] || continue
+  [ -n "$PROJECT" ] || PROJECT=${d%/}
+  [ -f "$d.ddev/config.yaml" ] && { PROJECT=${d%/}; break; }
+done
+echo "PROJECT=${PROJECT:-<no checkout found under $PWD>}"
 REQUIRED_FAILED=()
 OPTIONAL_FAILED=()
 
@@ -123,10 +131,16 @@ install_ddev() {
 }
 
 setup_ubuntu_user() {
-  # Let ubuntu reach the Docker socket; stop git's "dubious ownership" refusal
+  # Let ubuntu reach the Docker socket, and let it run ddev-hostname without
+  # a password: *.ddev.site doesn't resolve here, so `ddev start` has to add
+  # the project's hostname to /etc/hosts.
   usermod -aG docker ubuntu &&
+  echo 'ubuntu ALL=(root) NOPASSWD: /usr/bin/ddev-hostname' > /etc/sudoers.d/ddev-hostname &&
+  chmod 0440 /etc/sudoers.d/ddev-hostname || return 1
+  # Hand the checkout to ubuntu; stop git's "dubious ownership" refusal
+  [ -n "$PROJECT" ] || { echo "no checkout found; skipping chown"; return 0; }
   git config --system --add safe.directory "$PROJECT" &&
-  if [ -d "$PROJECT" ]; then chown -R ubuntu:ubuntu "$PROJECT"; fi
+  chown -R ubuntu:ubuntu "$PROJECT"
 }
 
 install_ddev_wrapper() {
@@ -143,18 +157,19 @@ EOF
 
 install_container_ca() {
   # Make DDEV's containers trust the sandbox's TLS-inspecting egress CAs.
-  # Use the copies baked into the image: /root/.ccr/ca-bundle.crt is only
-  # written after this script has finished, so it can't be read here.
-  local certs=(/usr/local/share/ca-certificates/egress-gateway-ca-*.crt
-               /usr/local/share/ca-certificates/swp-ca-*.crt)
-  local c d
-  for c in "${certs[@]}"; do
-    [ -s "$c" ] || { echo "missing egress CA file: $c"; return 1; }
+  # Use whichever copies are baked into the image (their names differ between
+  # image versions): /root/.ccr/ca-bundle.crt is only written after this
+  # script has finished, so it can't be read here.
+  local certs=() c d
+  for c in /usr/local/share/ca-certificates/*.crt; do
+    [ -s "$c" ] && certs+=("$c")
   done
+  [ ${#certs[@]} -gt 0 ] || { echo "no egress CA files in /usr/local/share/ca-certificates"; return 1; }
+  echo "egress CAs: ${certs[*]}"
   for d in web-build db-build; do
     mkdir -p /home/ubuntu/.ddev/$d &&
-    # awk 1, not cat: swp-ca-production.crt has no trailing newline, and cat
-    # glues two certs together, which breaks the container's whole CA bundle.
+    # awk 1, not cat: a cert file with no trailing newline (swp-ca-production.crt
+    # was one) gets glued to the next, which breaks the container's CA bundle.
     awk 1 "${certs[@]}" > /home/ubuntu/.ddev/$d/ccr-ca.crt &&
     printf 'COPY ccr-ca.crt /usr/local/share/ca-certificates/ccr-ca.crt\nRUN update-ca-certificates\n' \
       > /home/ubuntu/.ddev/$d/pre.Dockerfile.ccr-ca || return 1
@@ -219,19 +234,32 @@ echo "Setup complete. Log: /tmp/setup-script.log"
 Notes on the script:
 
 - `PROJECT` is found rather than hardcoded, since the checkout's name matches
-  whichever repository the environment is attached to.
-- It uses the CA files baked into the image
-  (`/usr/local/share/ca-certificates/egress-gateway-ca-*.crt`, `swp-ca-*.crt`).
+  whichever repository the environment is attached to, and its parent
+  directory differs between images (`/workspace` on some, `/home/user` on
+  others). The script starts in that parent directory, so it looks in `$PWD`.
+- It uses every CA file baked into the image
+  (`/usr/local/share/ca-certificates/*.crt`) rather than a fixed list of
+  names: older images shipped `egress-gateway-ca-*.crt` and `swp-ca-*.crt`,
+  newer ones ship only `egress-gateway-ca-*.crt`, and requiring a file that
+  is gone fails the whole script.
   `/root/.ccr/ca-bundle.crt` isn't written until after the setup script has
   finished, so it can't be used here.
-- The CA files are joined with `awk 1`, not `cat`: `swp-ca-production.crt` has
-  no trailing newline, and `cat` produces
+- The CA files are joined with `awk 1`, not `cat`: a cert file with no
+  trailing newline (`swp-ca-production.crt` was one) makes `cat` produce
   `-----END CERTIFICATE----------BEGIN CERTIFICATE-----`, which corrupts the
   container's entire CA bundle (`curl error 77`, post-start `composer install`
   exits 100).
-- `ubuntu` has no passwordless sudo, so `mkcert -install` runs with
+- `ubuntu` has no general passwordless sudo, so `mkcert -install` runs with
   `TRUST_STORES=nss` (a plain install fails adding to the system store), and
   every `sudo` uses `-n` so it fails instead of waiting for a password.
+- The one exception is `/usr/bin/ddev-hostname`, allowed in
+  `/etc/sudoers.d/ddev-hostname`. `<project>.ddev.site` doesn't resolve in the
+  sandbox, so `ddev start` adds it to `/etc/hosts` through that helper;
+  without the rule it stops with `sudo: a password is required`.
+- The environment tools Claude uses to save a setup script (`update_environment`,
+  `create_environment`) refuse one longer than 100 lines. To save this script
+  that way, drop the blank lines and shorten the comments; pasting it into the
+  environment's settings has no such limit.
 - The wrapper uses `sudo -u ubuntu -H`, not `sudo -iu ubuntu`: with `-i` the
   directory argument is lost and DDEV says "could not find a project".
 - The ngrok step is left in, but ngrok can't tunnel out of this sandbox (see
@@ -481,6 +509,9 @@ blocked this way.
 | `DDEV is not designed to be run with root privileges` | The wrapper is missing (`which ddev` shows `/usr/bin/ddev`). Run `sudo -u ubuntu -H bash -c 'cd /workspace/<repo> && /usr/bin/ddev <command>'`. |
 | `permission denied ... /var/run/docker.sock` | `ubuntu` isn't in the `docker` group; `id ubuntu` should list it. |
 | Docker not responding | See `/tmp/dockerd.log`. |
+| Files in the repo owned by root | The script didn't find the checkout (see the `PROJECT=` line in `/tmp/setup-script.log`): `chown -R ubuntu:ubuntu <checkout>`. |
+| `ddev start` fails with `sudo: a password is required` / `Failed to elevate command` | `ubuntu` can't run `ddev-hostname`. As root: `echo 'ubuntu ALL=(root) NOPASSWD: /usr/bin/ddev-hostname' > /etc/sudoers.d/ddev-hostname && chmod 0440 /etc/sudoers.d/ddev-hostname`. |
+| Setup fails with `missing egress CA file: ...swp-ca-*.crt` | An older copy of the script that needs a CA file newer images don't ship. Update `install_container_ca` from this page. |
 | `Cannot connect to the Docker daemon` after resuming a session | `dockerd` isn't running. Add the [SessionStart hook](#3-sessionstart-hook-restart-docker-after-a-resume), or start it by hand: `rm -f /var/run/docker.pid; nohup dockerd >/tmp/dockerd.log 2>&1 &`, then `ddev start`. |
 | Files in the repo owned by root | The checkout didn't exist when the script ran: `chown -R ubuntu:ubuntu /workspace/<repo>`. |
 | `self-signed certificate in certificate chain` in a container; image build stuck in `composer self-update` | Egress CA not installed. Check `~/.ddev/web-build/pre.Dockerfile.ccr-ca`, then `ddev utility rebuild`. |
