@@ -171,9 +171,9 @@ ddev_global_config() {
 }
 
 install_ngrok() {
-  # ngrok for `ddev share` (cloudflared can't work here). NGROK_AUTHTOKEN is
-  # set in the environment settings; store it in ubuntu's ngrok config because
-  # the ddev wrapper passes only PATH through to ubuntu.
+  # ngrok for `ddev share` (cloudflared can't work here). The setup script
+  # has been observed to run without the environment's variables, so the
+  # NGROK_AUTHTOKEN branch below normally doesn't fire; see "What doesn't work".
   local tgz=/tmp/ngrok.tgz
   curl -fsSL https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz -o "$tgz" &&
   tar -xzf "$tgz" -C /usr/local/bin &&
@@ -316,8 +316,61 @@ login form:
 ddev drush uli --uri=https://<project>.ddev.site --no-browser
 ```
 
-Example script (`shot.js`) that screenshots the home page, logs in, and
-screenshots the admin content listing:
+### The `ddev shots` command
+
+The easiest way is the `ddev shots` host command in
+[`scripts/ddev-commands/host/shots`](../scripts/ddev-commands/host/shots),
+which wraps all of the above (proxy bypass, certificate, one-time login
+link). Copy it into the project once DDEV is configured:
+
+```bash
+mkdir -p .ddev/commands/host
+cp <this-repo>/scripts/ddev-commands/host/shots .ddev/commands/host/
+```
+
+```text
+ddev shots [--login[=name]] [--mobile] [--no-full] [--out=dir] [path|url ...]
+```
+
+```bash
+ddev shots                                        # the home page
+ddev shots --login --mobile / /admin/content      # logged in as user 1, plus a phone-sized capture
+```
+
+- With no path it screenshots `/`. Paths are relative to the project's
+  primary URL; full URLs work too.
+- Captures are full-page at 1280x800; `--no-full` limits them to the
+  viewport, and `--mobile` adds a 390x844 capture of every page.
+- `--login` logs in through `drush uli` as user 1, `--login=name` as that
+  user.
+- PNGs go to `shots/` in the project (`--out=dir` changes that), named
+  `<slug>-desktop.png` and `<slug>-mobile.png`. **Add `/shots/` to the
+  project's `.gitignore`** if you adopt the command in your own repository.
+  Under the `ddev` wrapper the command runs as `ubuntu`, so an `--out`
+  directory must be writable by that user (root's `/tmp` directories often
+  aren't: `EACCES: permission denied, mkdir`).
+- It prints `status  file  "title"` for every page and exits non-zero if any
+  page returned a status of 400 or more, or failed to load.
+
+Output of the second example on the Umami demo site:
+
+```text
+200  /home/user/d11demo/shots/home-desktop.png  "Home | Drush Site-Install"
+200  /home/user/d11demo/shots/admin-content-desktop.png  "Content | Drush Site-Install"
+200  /home/user/d11demo/shots/home-mobile.png  "Home | Drush Site-Install"
+200  /home/user/d11demo/shots/admin-content-mobile.png  "Content | Drush Site-Install"
+```
+
+Playwright runs on the host, not in the web container. The command finds the
+preinstalled copy itself: it sets `NODE_PATH` to the global npm root and,
+when unset, `PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers`, because the `ddev`
+wrapper re-runs DDEV as `ubuntu` with only `PATH` preserved.
+
+### Writing your own script
+
+For anything `ddev shots` doesn't cover (clicking through a form, waiting for
+an element), write a Playwright script. This example (`shot.js`) screenshots
+the home page, logs in, and screenshots the admin content listing:
 
 ```js
 const { chromium } = require('playwright');
@@ -366,11 +419,25 @@ them to you.
 - **`ddev share` with cloudflared.** It gets a `*.trycloudflare.com` URL, but
   the tunnel needs Cloudflare's edge on port 7844, which is blocked
   (`dial tcp ...:7844: i/o timeout`); the URL answers 530.
-- **`ddev share` with ngrok** (tested with 3.39.11). Going straight through the
-  egress gateway, ngrok first rejects the re-signed certificate
-  (`x509: certificate signed by unknown authority`). With `connect_cas: host`
-  under `agent:` in `~/.config/ngrok/ngrok.yml`, TLS verifies, but the gateway
-  then closes the tunnel (`failed to send authentication request: session
+- **`ddev share` with ngrok.** Observed with ngrok 3.39.16 and DDEV v1.25.6
+  (2026-12-20):
+  - Under the `ddev` wrapper, ngrok runs as `ubuntu` with only `PATH`
+    preserved, so without `HTTPS_PROXY`. It then fails with
+    `x509: certificate signed by unknown authority`.
+  - With `HTTPS_PROXY` passed through
+    (`sudo -n -u ubuntu -H env HTTPS_PROXY="$HTTPS_PROXY" /usr/bin/ddev share ...`)
+    the certificate error is gone and ngrok authenticates a real token, but
+    the ngrok server then closes the session with `ERR_NGROK_9009`: "Running
+    the agent with an http/s proxy is a Pay-as-you-go feature". So on a free
+    ngrok plan `ddev share` cannot work here. Whether a paid plan carries
+    traffic is untested.
+  - The setup script's `install_ngrok` step cannot store `NGROK_AUTHTOKEN`:
+    the setup script runs without the environment's variables (the variable
+    was present in the session, but `ubuntu`'s `ngrok.yml` was absent).
+
+  Earlier, with 3.39.11 going straight through the egress gateway, setting
+  `connect_cas: host` under `agent:` in `~/.config/ngrok/ngrok.yml` made TLS
+  verify, but the gateway then closed the tunnel (`failed to send authentication request: session
   closed`). The sandbox's own notes (`/root/.ccr/README.md`) list ngrok as an
   unsupported client.
 - **Anything on ports other than 80/443**: SSH git remotes (port 22), 8080,
